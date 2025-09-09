@@ -174,6 +174,8 @@ Each chip design carries its own "code name", which, among other things, is refl
 | TYPC     |                  |
 | ZOOM     | AB571x           |
 | EAGR     | AB568x           |
+| VIVA     | AB565x           |
+| LEAR     | AB575x           |
 
 ## Resources
 
