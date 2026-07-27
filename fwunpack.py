@@ -115,6 +115,119 @@ def probe_blocks(data, roffset, dataoff, count, blocksize=512):
     return blocks
 
 
+def parse_fot_image(data, outdir, userkey=0, recover=False, regionbase=0x200):
+    """
+    Parse a ".fot" OTA image.
+
+    These are not flash images - there is no LVMG-scrambled boot header and no
+    region table at 0x40. Instead the first 0x200 bytes hold a plain header:
+
+        0x00  "FOT\\0"  |  u32 total length (filesize - 8)
+        0x08  sections, each  tag^0x80 | u32 length | body
+              seen so far: INFO (0x30, holds a build id), DEV (0x0c), DATA (0x18)
+
+    and the regions simply follow from 0x200 onwards, chained by their own
+    headers - next region is at  offset + hsize + dsize.  The region headers,
+    the block CRC arrays and the cipher are all exactly as in a flash image.
+    """
+    data = bytearray(data)
+    outdir.mkdir(exist_ok=True)
+
+    total, = struct.unpack_from('<I', data, 4)
+    print(f'FOT image: total length ${total:08X} ({total} bytes), file is {len(data)}')
+    if total + 8 != len(data):
+        print(f'** Length field does not match the file size (off by {len(data) - total - 8})')
+
+    # walk the plain header sections
+    off = 8
+    while off + 8 <= regionbase:
+        tag = bytes(v & 0x7F for v in data[off : off + 4])
+        if not tag[0:1].isalpha():
+            break
+        size, = struct.unpack_from('<I', data, off + 4)
+        name = tag.rstrip(b'\0').decode(errors='replace')
+        print(f'section "{name}" @{off:x}, {size} bytes: {bytes(data[off+8 : off+8+size]).hex()}')
+        off += 8 + size
+
+    #
+    # Walk the region chain
+    #
+    roffset = regionbase
+
+    while roffset + 16 <= len(data):
+        rh_hdr, rh_hcrc = struct.unpack_from('<14sH', data, roffset)
+        rh_type, rh_hsize, rh_dsize, rh_wtw = struct.unpack_from('<4sIIH', data, roffset)
+
+        if not all(0x41 <= (v & 0x7F) <= 0x5A for v in rh_type):
+            break
+
+        rh_type = bytes(v & 0x7F for v in rh_type).decode()
+
+        if ab_crc16(rh_hdr) != rh_hcrc:
+            print(f'Region header CRC mismatch at @{roffset:x}')
+            break
+
+        dataoff = roffset + rh_hsize
+        dataend = dataoff + rh_dsize
+
+        print(f'-> "{rh_type}" - header @{roffset:x} ({rh_hsize} bytes),'
+              f' data @{dataoff:x} ({rh_dsize} bytes), wtw = {rh_wtw:04x}')
+
+        if dataend > len(data):
+            print('** Region data runs past the end of the file')
+            break
+
+        # XRES is stored with a zero key, XCOD needs the code key
+        key = 0 if rh_type == 'XRES' else userkey
+
+        if recover and rh_type != 'XRES':
+            probe = probe_blocks(data, roffset, dataoff, 2)
+            if len(probe) < 2:
+                print('Not enough blocks to recover a key from')
+            else:
+                rkey, score, runnerup = recover_region_key(probe)
+                if rkey is None:
+                    print('Could not solve for the region key')
+                else:
+                    print(f'   recovered region key ${rkey:08X}'
+                          f' - entropy {score:.2f} bits/byte, next best {runnerup:.2f}')
+                    if runnerup is not None and (runnerup - score) < 1.0:
+                        print('   ** small margin over the runner-up, treat with suspicion')
+                    key = rkey
+
+        #
+        # Deobfuscate
+        #
+        nblocks = (rh_dsize + 0x1FF) // 512
+        bad = 0
+
+        for blk in range(nblocks):
+            off = dataoff + blk * 512
+            blockcrc, = struct.unpack_from('<H', data, roffset + 16 + blk * 2)
+            ab_lfsr_cipher_in(data, off, 512, key ^ blockcrc)
+
+            if ab_crc16(data[off : off + 512], blk + 1) != blockcrc:
+                bad += 1
+
+        if bad:
+            print(f'   {bad} of {nblocks} blocks failed their CRC')
+            # NOTE: passing CRCs still would not prove the key is right - see parse_flash_image()
+
+        regdata = data[dataoff : dataoff + rh_dsize]
+
+        if rh_type == 'XCOD':
+            (outdir/'app.bin').write_bytes(regdata)
+        elif rh_type == 'XRES':
+            (outdir/'res.bin').write_bytes(regdata)
+            parse_res(regdata, outdir/'res')
+        else:
+            (outdir/f'region_{rh_type}.bin').write_bytes(regdata)
+
+        roffset += rh_hsize + rh_dsize
+
+    (outdir/'decrypted.bin').write_bytes(data)
+
+
 def parse_flash_image(data, outdir, userkey=0, recover=False):
     data = bytearray(data)
     outdir.mkdir(exist_ok=True)
@@ -327,6 +440,9 @@ for fname in args.file:
             hdr = f.read(4) ; f.seek(0)
             if hdr == b'DCF\0':
                 raise NotImplementedError('DCF parsing is not implemented yet')
+            elif hdr == MAGICSIGN_FOT:
+                data = bytearray(f.read())
+                parse_fot_image(data, outdir, codekey, args.recover_key)
             else:
                 data = bytearray(f.read())
                 parse_flash_image(data, outdir, codekey, args.recover_key)
