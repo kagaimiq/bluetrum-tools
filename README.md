@@ -73,7 +73,11 @@ Each supplied image is unpacked to a respective `<image filename>_unpack` direct
 
 ```
 
-If you have a flash dump, most likely than not you need to obtain the key that is used for the scrambling of the code area.
+It also handles the `.fot` images that turn up as OTA update payloads. Those are not laid out like a flash dump — no boot header and no region table — so there is no `header.bin` or `boot-code.bin` to write out, just `app.bin`, `res.bin` and the unpacked `res` directory. The `INFO` section in their header carries the chip codename, e.g. `QUEN` for a BT8959.
+
+If you have a flash dump, most likely than not you need to obtain the key that is used for the scrambling of the code area — with `download.py` above, for instance. Failing that, `-R`/`--recover-key` works it out from the image itself; it takes a few seconds.
+
+⚠ **A key that passes the CRCs is not necessarily the right key.** The key differences that the CRCs cannot see form a 16-bit kernel, so there are 65536 keys that satisfy every block CRC *and* the region CRC while decrypting to completely different data — only one of them is real. So if `app.bin` comes out looking like noise rather than code, don't take the absence of CRC complaints as proof the key was correct; you have probably landed on one of the other 65535. `--recover-key` tells them apart by looking at the plaintext.
 
 ### fwmake1.py
 
@@ -168,7 +172,7 @@ Each chip design carries its own "code name", which, among other things, is refl
 | OSCR     |                  |
 | ABLE     |                  |
 | PRAO     | AB560x           |
-| QUEN     | BT895x           |
+| QUEN     | BT895x (seen on BT8959T5) |
 | RCKT     |                  |
 | SMAT     | AB563x, BT892x, BT891x(?) |
 | TYPC     |                  |
