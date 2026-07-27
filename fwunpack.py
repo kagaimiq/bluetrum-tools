@@ -3,6 +3,7 @@ from pathlib import Path
 from bluetrum.cipher import *
 from bluetrum.crc import *
 from bluetrum.magic import *
+from bluetrum.keyrec import recover_region_key
 
 ################################################################################
 
@@ -16,6 +17,11 @@ ap.add_argument('-u', '--userkey', metavar='KEY', type=anyint,
 
 ap.add_argument('-U', '--codekey', metavar='KEY', type=anyint,
                 help='Direct assignment of the code key (instead of it being derived from the user key passed with the "-u" option above)')
+
+ap.add_argument('-R', '--recover-key', action='store_true',
+                help='Recover the code key from the image itself, instead of needing it up front.'
+                     ' Solves the block CRCs for the key and then picks the one that decrypts to'
+                     ' something (see bluetrum/keyrec.py). Takes a few seconds.')
 
 ap.add_argument('file', nargs='+',
                 help='Firmware file(s) to parse')
@@ -97,7 +103,19 @@ def parse_res(data, outdir, base=0x11000000):
 
 #---------------------------------------------------------------#
 
-def parse_flash_image(data, outdir, userkey=0):
+def probe_blocks(data, roffset, dataoff, count, blocksize=512):
+    """ Gather the first few (index, still-scrambled data, stored CRC) triples of a region """
+    blocks = []
+    for blk in range(count):
+        off = dataoff + blk * blocksize
+        if off + blocksize > len(data):
+            break
+        blockcrc, = struct.unpack_from('<H', data, roffset + 16 + blk * 2)
+        blocks.append((blk, bytes(data[off : off + blocksize]), blockcrc))
+    return blocks
+
+
+def parse_flash_image(data, outdir, userkey=0, recover=False):
     data = bytearray(data)
     outdir.mkdir(exist_ok=True)
 
@@ -212,6 +230,24 @@ def parse_flash_image(data, outdir, userkey=0):
         print(f'  data spans :: @{dataoff:x}...{dataend-1:x}')
 
         #
+        # Recover the key from the image, if asked to
+        #
+        if recover and key != 0:
+            probe = probe_blocks(data, roffset, dataoff, 2)
+            if len(probe) < 2:
+                print('Not enough blocks to recover a key from')
+            else:
+                rkey, score, runnerup = recover_region_key(probe)
+                if rkey is None:
+                    print('Could not solve for the region key')
+                else:
+                    print(f'Recovered region key ${rkey:08X}'
+                          f' - entropy {score:.2f} bits/byte, next best {runnerup:.2f}')
+                    if runnerup is not None and (runnerup - score) < 1.0:
+                        print('** The margin over the runner-up is small, so treat this with suspicion')
+                    key = rkey
+
+        #
         # Deobfuscate the data!
         #
         for off in range(dataoff, dataend, 512):
@@ -234,8 +270,20 @@ def parse_flash_image(data, outdir, userkey=0):
             print('Region data CRC mismatch')
             if rh_type == 'XCOD':
                 print("** That was the main code area. Perhaps you haven't supplied a correct userkey?")
+                print("** Or try --recover-key to work it out from the image.")
                 break
             continue
+
+        #
+        # NOTE: passing CRCs does *not* mean the key was right.
+        #
+        # The key differences that the CRCs cannot see form a 16-bit kernel, so
+        # there are 65536 keys that satisfy every block CRC *and* the region CRC
+        # above while decrypting to entirely different data.  Only one of them is
+        # the real key.  If the output looks like noise rather than code, you have
+        # most likely landed on one of the other 65535 - --recover-key sorts them
+        # out by looking at the plaintext.
+        #
 
         regdata = data[dataoff : dataoff + rh_dsize]
 
@@ -281,7 +329,7 @@ for fname in args.file:
                 raise NotImplementedError('DCF parsing is not implemented yet')
             else:
                 data = bytearray(f.read())
-                parse_flash_image(data, outdir, codekey)
+                parse_flash_image(data, outdir, codekey, args.recover_key)
 
     except Exception as e:
         print('[!]', e)
